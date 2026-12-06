@@ -1,6 +1,7 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts'
 import webpush from 'npm:web-push'
 import { createClient } from 'npm:@supabase/supabase-js'
+import { isInQuietHours, notificationForUpdate } from './notifications.ts'
 
 const VAPID_PUBLIC_KEY = Deno.env.get('VAPID_PUBLIC_KEY')!
 const VAPID_PRIVATE_KEY = Deno.env.get('VAPID_PRIVATE_KEY')!
@@ -8,8 +9,6 @@ const VAPID_SUBJECT = Deno.env.get('VAPID_SUBJECT')!
 const WEBHOOK_SECRET = Deno.env.get('WEBHOOK_SECRET')!
 
 webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY)
-
-type Role = 'husband' | 'wife'
 
 type PushSubRow = {
   id: string
@@ -32,55 +31,38 @@ serve(async (req) => {
       return new Response('Not a shared_status update', { status: 200 })
     }
 
-    const oldRecord = payload.old_record
-    const newRecord = payload.record
-
-    // Decide what changed and who should hear about it
-    let notifyRole: Role
-    let title: string
-    let body: string
-
-    if (oldRecord.husband_is_taped !== newRecord.husband_is_taped) {
-      notifyRole = 'wife'
-      title = 'Husband Tape Status'
-      body = newRecord.husband_is_taped ? 'Now Taped' : 'Tape Off'
-    } else if (oldRecord.tape_estimated_off !== newRecord.tape_estimated_off) {
-      notifyRole = 'wife'
-      title = 'Off-Time Updated'
-      body = newRecord.tape_estimated_off ? 'A new time is set.' : 'Off-time cleared.'
-    } else if (oldRecord.wife_status !== newRecord.wife_status) {
-      notifyRole = 'husband'
-      title = 'Wife Availability'
-      body = String(newRecord.wife_status).replace('_', ' ').toUpperCase()
-    } else {
-      // Only last_updated changed, or nothing relevant — skip silently
-      return new Response(JSON.stringify({ success: true, skipped: true }), {
-        headers: { 'Content-Type': 'application/json' },
-      })
+    const now = new Date()
+    const notification = notificationForUpdate(payload.old_record, payload.record, now)
+    if (!notification) {
+      return Response.json({ success: true, skipped: true })
     }
+    const { notifyRole, title, body } = notification
 
     // Admin client (service role, bypasses RLS) so we can read all profiles
     const supabaseUrl = Deno.env.get('SUPABASE_URL')!
     const supabaseServiceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
     const supabaseAdmin = createClient(supabaseUrl, supabaseServiceRoleKey)
 
-    // Fetch subscriptions + profiles, then join in memory
-    const [{ data: subs, error: subsError }, { data: profiles, error: profilesError }] =
-      await Promise.all([
-        supabaseAdmin.from('push_subscriptions').select('id, user_id, endpoint, subscription'),
-        supabaseAdmin.from('profiles').select('id, role'),
-      ])
+    const { data: recipient, error: profileError } = await supabaseAdmin
+      .from('profiles')
+      .select('id, quiet_hours_start, quiet_hours_end, quiet_hours_tz')
+      .eq('role', notifyRole)
+      .maybeSingle()
+
+    if (profileError) throw profileError
+    if (!recipient || (notifyRole === 'wife' && isInQuietHours(
+      recipient.quiet_hours_start, recipient.quiet_hours_end, recipient.quiet_hours_tz, now,
+    ))) {
+      return Response.json({ success: true, skipped: true })
+    }
+
+    const { data: subs, error: subsError } = await supabaseAdmin
+      .from('push_subscriptions')
+      .select('id, user_id, endpoint, subscription')
+      .eq('user_id', recipient.id)
 
     if (subsError) throw subsError
-    if (profilesError) throw profilesError
-
-    const roleByUserId = new Map<string, Role>(
-      (profiles ?? []).map((p) => [p.id as string, p.role as Role])
-    )
-
-    const targets = ((subs ?? []) as PushSubRow[]).filter(
-      (sub) => roleByUserId.get(sub.user_id) === notifyRole
-    )
+    const targets = (subs ?? []) as PushSubRow[]
 
     // Send, and collect expired subscriptions for cleanup
     const expiredIds: string[] = []

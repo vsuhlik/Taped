@@ -1,3 +1,6 @@
+-- Baseline for a new database. Apply supabase/migrations after loading it.
+-- On the existing database, apply only pending migrations.
+
 do $$
 begin
 	create type public.app_role as enum ('husband', 'wife');
