@@ -1,11 +1,18 @@
 export type Role = 'husband' | 'wife'
 
+const readinessLabels = {
+  not_ready: 'Not tonight',
+  interested_later: 'Maybe later',
+  ready_now: 'Ready now',
+}
+
 type StatusRecord = {
   husband_is_taped: boolean
   tape_estimated_off: string | null
   planned_tape_on_time?: string | null
   planned_tape_on_tz?: string | null
-  wife_status: string
+  wife_status: keyof typeof readinessLabels
+  wife_status_updated_at?: string | null
   wife_status_reset_reason?: 'manual' | 'expired' | null
 }
 
@@ -24,10 +31,15 @@ export function notificationForUpdate(old: StatusRecord, next: StatusRecord, now
       weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
       hour12: true, timeZoneName: 'short', timeZone: next.planned_tape_on_tz || 'UTC',
     }).format(new Date(next.planned_tape_on_time))
-    return { notifyRole: 'wife', title: 'Planned tape-on', body: `Matt plans to tape up ${when}.` }
+    return {
+      notifyRole: 'wife',
+      title: 'Tape-on scheduled',
+      body: `Matt plans to tape up ${when}. Tap to update your status.`,
+    }
   }
-  if (!next.wife_status_reset_reason && (old.wife_status !== next.wife_status || old.wife_status_reset_reason)) {
-    return { notifyRole: 'husband', title: 'Wife Availability', body: next.wife_status.replace(/_/g, ' ').toUpperCase() }
+  if (!next.wife_status_reset_reason && (old.wife_status !== next.wife_status ||
+      old.wife_status_updated_at !== next.wife_status_updated_at || old.wife_status_reset_reason)) {
+    return { notifyRole: 'husband', title: 'Wife Availability', body: readinessLabels[next.wife_status] }
   }
   return null
 }
